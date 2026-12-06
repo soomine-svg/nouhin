@@ -329,32 +329,141 @@
   $('gateBtn').addEventListener('click', openGate);
   $('passInput').addEventListener('keydown', e => { if(e.key==='Enter') openGate(); });
 
+  // ログインの流れ（2026-12-06 速くした）
+  //   ① prepare でパスワード確認＋鍵をもらう（数秒）→ すぐ画面を開く
+  //   ② 受け取り済みの一覧は、ブラウザが Drive に直接まとめて問い合わせて裏で集める
+  //      （以前は GAS が1枚ずつ数えていて、写真が2万枚を超えた園で4分以上かかっていた）
+  //   ③ 一覧がそろうまで「送る」ボタンは押せない（受取済みの判定ができないと二重送信になるため）
+  //   ②が失敗したら、以前の GAS の status で取り直す
+  let snapshotReady = false;
+  let folderIdByPath = null;   // 保存先パス -> Drive のフォルダID（受け取り済みの一覧を作るときに一緒に覚える）
+  let folderRootId = '';
+
+  let gateBusy = false;   // ログインボタンの二度押し・Enter の連打で二重に動かないように
   async function openGate(){
+    if(gateBusy || PASS) return;
     const pass = $('passInput').value.trim();
     if(!pass){ $('gateErr').textContent='パスワードを入れてください'; return; }
     $('gateErr').textContent='確認しています…';
+    gateBusy = true;
+    let p;
     try{
-      const res = await fetch(`${GAS_URL}?action=status&school=${enc(SCHOOL_CODE)}&pass=${enc(pass)}&t=${Date.now()}`);
-      const d = await res.json();
-      if(!d.ok){ $('gateErr').textContent = d.error || 'パスワードが違うようです'; return; }
-      PASS = pass;
-      SCHOOL_NAME = d.schoolName || '';
-      setReceived(d.received || []);
-      $('schoolName').textContent = d.schoolName;
-      if(d.lastDate){
-        $('statusDate').textContent = d.lastDate + '分';
-        $('statusSuffix').textContent = 'まで受け取り済みです';
-      }else{
-        $('statusDate').textContent = 'まだ受け取りはありません';
-        $('statusSuffix').textContent = '';
-      }
-      renderClassStatus(d.classes || []);
-      $('gate').classList.add('hidden');
-      $('mainHead').classList.remove('hidden');
-      $('mainCard').classList.remove('hidden');
+      const res = await fetch(`${GAS_URL}?action=prepare&school=${enc(SCHOOL_CODE)}&pass=${enc(pass)}&t=${Date.now()}`);
+      p = await res.json();
     }catch(err){
       $('gateErr').textContent = '通信に失敗しました。電波のよい場所でお試しください。';
+      return;
+    }finally{
+      gateBusy = false;
     }
+    if(!p || !p.ok){ $('gateErr').textContent = (p && p.error) || 'パスワードが違うようです'; return; }
+    PASS = pass;
+    SCHOOL_NAME = p.schoolName || '';
+    $('schoolName').textContent = p.schoolName;
+    $('statusDate').textContent = '受け取り状況を確認しています…';
+    $('statusSuffix').textContent = '';
+    $('gate').classList.add('hidden');
+    $('mainHead').classList.remove('hidden');
+    $('mainCard').classList.remove('hidden');
+    loadStatus(p.token, p.rootId);   // 待たない（裏で集める）
+  }
+
+  function applyStatus(d){
+    setReceived(d.received || []);
+    if(d.lastDate){
+      $('statusDate').textContent = d.lastDate + '分';
+      $('statusSuffix').textContent = 'まで受け取り済みです';
+    }else{
+      $('statusDate').textContent = 'まだ受け取りはありません';
+      $('statusSuffix').textContent = '';
+    }
+    renderClassStatus(d.classes || []);
+    snapshotReady = true;
+    if(files.length) updatePreview();
+  }
+
+  async function loadStatus(token, rootId){
+    try{
+      const d = await listSnapshot(token, rootId);
+      applyStatus(d);
+    }catch(err){
+      // 直接の問い合わせが使えなかったときは、以前のやり方（GAS が数える）で取り直す
+      folderIdByPath = null;
+      try{
+        const res = await fetch(`${GAS_URL}?action=status&school=${enc(SCHOOL_CODE)}&pass=${enc(PASS)}&t=${Date.now()}`);
+        const d = await res.json();
+        if(!d.ok) throw new Error(d.error || 'status');
+        applyStatus(d);
+      }catch(err2){
+        $('statusDate').textContent = '受け取り状況を確認できませんでした。ページを開き直してください。';
+      }
+    }
+  }
+
+  /** 園フォルダ以下を Drive に直接問い合わせ、GAS の status と同じ形（received・classes・lastDate）で返す */
+  async function listSnapshot(token, rootId){
+    const pathOf = new Map([[rootId, '']]);
+    const received = [];
+    const cls = new Map();   // パス -> {count, latest}
+    let latest = '';
+    const BATCH = 5, WORKERS = 12;   // 実測（12/6・よつば569フォルダ・21,518枚）：約20秒
+    async function listChildren(ids){
+      const q = '(' + ids.map(i => `'${i}' in parents`).join(' or ') + ') and trashed=false';
+      let out = [], pageToken = '';
+      for(;;){
+        const url = 'https://www.googleapis.com/drive/v3/files?q=' + enc(q)
+          + '&fields=' + enc('nextPageToken,files(id,name,mimeType,size,modifiedTime,parents)')
+          + '&pageSize=1000' + (pageToken ? '&pageToken=' + enc(pageToken) : '');
+        const r = await fetch(url, { headers:{ Authorization:'Bearer '+token } });
+        if(!r.ok) throw new Error('list ' + r.status);
+        const d = await r.json();
+        out = out.concat(d.files || []);
+        if(!d.nextPageToken) return out;
+        pageToken = d.nextPageToken;
+      }
+    }
+    let level = [rootId];
+    while(level.length){
+      const chunks = [];
+      for(let i=0; i<level.length; i+=BATCH) chunks.push(level.slice(i, i+BATCH));
+      const results = new Array(chunks.length);
+      let ci = 0;
+      await Promise.all(Array.from({length: Math.min(WORKERS, chunks.length)}, async () => {
+        while(ci < chunks.length){ const k = ci++; results[k] = await listChildren(chunks[k]); }
+      }));
+      level = [];
+      for(const items of results){
+        for(const it of items){
+          const par = (it.parents || []).find(x => pathOf.has(x));
+          if(par === undefined) continue;
+          const pre = pathOf.get(par);
+          const full = (pre ? pre + '/' : '') + it.name;
+          if(it.mimeType === 'application/vnd.google-apps.folder'){
+            pathOf.set(it.id, full); level.push(it.id);
+          }else{
+            received.push(full + '|' + (it.size || 0));
+            const k = pre || '（フォルダなし）';
+            const c = cls.get(k) || { count:0, latest:'' };
+            c.count++;
+            if(it.modifiedTime > c.latest) c.latest = it.modifiedTime;
+            cls.set(k, c);
+            if(it.modifiedTime > latest) latest = it.modifiedTime;
+          }
+        }
+      }
+    }
+    folderIdByPath = new Map();
+    pathOf.forEach((path, id) => { if(path) folderIdByPath.set(path, id); });
+    folderRootId = rootId;
+    const classes = Array.from(cls, ([name, c]) => ({ name, count:c.count, lastDate: c.latest ? fmtJstDate(c.latest) : '' }));
+    classes.sort((a, b) => a.name < b.name ? -1 : (a.name > b.name ? 1 : 0));
+    return { received, classes, lastDate: latest ? fmtJstDate(latest) : '' };
+  }
+
+  /** "2026-12-03T05:12:00.000Z" → "12月3日"（日本時間） */
+  function fmtJstDate(iso){
+    const d = new Date(new Date(iso).getTime() + 9*3600*1000);
+    return (d.getUTCMonth()+1) + '月' + d.getUTCDate() + '日';
   }
 
   function renderClassStatus(classes){
@@ -604,7 +713,10 @@
     const doneList    = sel.filter(s=> isReceived(s.drivePath, s.file));
     const pending = pendingList.length;
 
-    if(sel.length===0){
+    if(!snapshotReady){
+      $('selcount').textContent = sel.length ? '受け取り状況を確認しています。少しお待ちください…' : '';
+      $('send').disabled = true;
+    }else if(sel.length===0){
       $('selcount').textContent = '';
       $('send').disabled = true;
     }else{
@@ -710,6 +822,7 @@
   }
 
   async function uploadCore(){
+    if(!snapshotReady) return;   // 受取済みの判定ができるまで送らない（二重送信を防ぐ）
     const sel = collectSelected();
     const pending = sel.filter(s=>!isReceived(s.drivePath, s.file));
     if(!pending.length){ $('done').classList.add('show'); return; }
@@ -794,23 +907,37 @@
     return d;
   }
 
-  /** 保存先パスのフォルダを、園名フォルダの下に上から順に作る（既にあれば再利用） */
+  /** 保存先パスのフォルダを、園名フォルダの下に作る（既にあれば再利用）。
+   *  ログイン時に分かったフォルダは問い合わせない。足りないものは同じ深さごとに6本ずつ並べて作る（2026-12-06） */
   async function buildFolders(distinctPaths, rootId, getToken, refresh){
     const cache = new Map();   // 累積パス -> folderId
-    const map = {};
-    distinctPaths.sort();
+    if(folderIdByPath && folderRootId === rootId) folderIdByPath.forEach((id, path) => cache.set(path, id));
+    const need = new Set();
     for(const dp of distinctPaths){
-      if(dp===''){ map['']=rootId; continue; }
+      if(dp==='') continue;
       const segs = dp.split('/');
-      let parent = rootId, acc='';
-      for(const seg of segs){
-        acc = acc ? acc+'/'+seg : seg;
-        let id = cache.get(acc);
-        if(!id){ id = await findOrCreateFolder(parent, seg, getToken, refresh); cache.set(acc, id); }
-        parent = id;
-      }
-      map[dp] = parent;
+      let acc = '';
+      for(const seg of segs){ acc = acc ? acc+'/'+seg : seg; if(!cache.has(acc)) need.add(acc); }
     }
+    const byDepth = new Map();
+    need.forEach(p => { const n = p.split('/').length; if(!byDepth.has(n)) byDepth.set(n, []); byDepth.get(n).push(p); });
+    const depths = Array.from(byDepth.keys()).sort((a,b)=>a-b);
+    for(const n of depths){
+      const list = byDepth.get(n);
+      let i = 0;
+      await Promise.all(Array.from({length: Math.min(6, list.length)}, async () => {
+        while(i < list.length){
+          const p = list[i++];
+          const cut = p.lastIndexOf('/');
+          const parentPath = cut < 0 ? '' : p.slice(0, cut);
+          const parentId = parentPath === '' ? rootId : cache.get(parentPath);
+          const id = await findOrCreateFolder(parentId, p.slice(cut+1), getToken, refresh);
+          cache.set(p, id);
+        }
+      }));
+    }
+    const map = {};
+    for(const dp of distinctPaths) map[dp] = dp==='' ? rootId : cache.get(dp);
     return map;
   }
 

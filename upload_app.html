@@ -844,8 +844,14 @@
     progressTxt.textContent='保存先フォルダを準備しています…';
     const distinct = Array.from(new Set(pending.map(s=>s.drivePath)));
     let folderMap;
-    try{ folderMap = await buildFolders(distinct, rootId, getToken, refresh); }
-    catch(err){ progressTxt.textContent='保存先フォルダの作成に失敗しました。もう一度お試しください。'; $('send').disabled=false; return; }
+    for(let round=0; ; round++){
+      try{ folderMap = await buildFolders(distinct, rootId, getToken, refresh); break; }
+      catch(err){
+        if(round >= ROUND_LIMIT){ progressTxt.textContent='保存先フォルダの作成に失敗しました。もう一度お試しください。'; $('send').disabled=false; return; }
+        await waitForNetwork(getToken, refresh);
+        progressTxt.textContent='保存先フォルダを準備しています…';
+      }
+    }
 
     // アップロード
     //   小さいもの … 今までどおり4つずつ並行
@@ -868,7 +874,12 @@
       while(idx<smalls.length){
         const s = smalls[idx++];
         const fid = folderMap[s.drivePath];
-        const ok = fid ? await uploadOne(s.file, fid, getToken, refresh) : false;
+        let ok = false;
+        for(let round=0; fid && !ok; round++){
+          ok = await uploadOne(s.file, fid, getToken, refresh);
+          if(ok || round >= ROUND_LIMIT) break;
+          await waitForNetwork(getToken, refresh);   // 回線が戻るまで待つ（戻ったらこの写真から続ける）
+        }
         if(ok){ addReceived(keyOf(s.drivePath, s.file)); done++; }
         else failed.push(s);
         upd();
@@ -884,7 +895,12 @@
         upd();
       };
       onProgress(0);
-      const ok = fid ? await uploadBig(s, fid, getToken, refresh, onProgress) : false;
+      let ok = false;
+      for(let round=0; fid && !ok; round++){
+        ok = await uploadBig(s, fid, getToken, refresh, onProgress);
+        if(ok || round >= ROUND_LIMIT) break;
+        await waitForNetwork(getToken, refresh);
+      }
       bigNote = '';
       if(ok){ addReceived(keyOf(s.drivePath, s.file)); done++; }
       else failed.push(s);
@@ -898,6 +914,49 @@
       progressTxt.textContent = `${done}/${total}${UNIT} 確かに届きました。残り ${failed.length}${UNIT} が未達です。「続きを送る」で送り直せます。`;
       $('send').disabled=false; $('send').textContent='続きを送る';
     }
+  }
+
+  // ---------- 回線が途切れたときの一時停止（2026-12-06） ----------
+  // 以前は1枚につき約5秒やり直して諦め、次の写真へ進んでいた。回線が5秒以上切れると
+  // 残りが次々「未達」になり、送信が終わってしまっていた（よつば 12/3 15:57 にぱったり止まった件の有力候補）。
+  // 今は送れなかったら一時停止し、Drive に届くようになるまで待ってから、その写真から自動で続ける。
+  // 同じ写真が回線の問題ではない理由で送れないときだけ、ROUND_LIMIT 回で諦めて「未達」にする。
+  const ROUND_LIMIT = 5;
+  let netWait = null;   // 待っている間は、全員が同じ1本を待つ
+  function waitForNetwork(getToken, refresh){
+    if(netWait) return netWait;
+    netWait = (async () => {
+      // Drive に届くなら回線は無事（その写真だけの問題）。少し間を置いて戻る
+      if(await canReachDrive(getToken, refresh)){ await sleep(5000); netWait = null; return; }
+      const txt = $('progressTxt');
+      const before = txt.textContent;
+      let delay = 5000;
+      for(;;){
+        txt.textContent = '通信が途切れています。つながり次第、自動で続きを送ります（このままお待ちください）';
+        await waitOnlineOrTimeout(delay);
+        if(await canReachDrive(getToken, refresh)) break;
+        delay = Math.min(delay * 2, 60000);
+      }
+      txt.textContent = before;
+      netWait = null;
+    })();
+    return netWait;
+  }
+  /** 指定の時間待つ。その間に「つながった」の知らせが来たら早めに戻る */
+  function waitOnlineOrTimeout(ms){
+    return new Promise(r => {
+      const done = () => { clearTimeout(t); window.removeEventListener('online', done); r(); };
+      const t = setTimeout(done, ms);
+      window.addEventListener('online', done);
+    });
+  }
+  /** Drive に届くか（返事が来れば届いている。鍵が古ければ取り直す） */
+  async function canReachDrive(getToken, refresh){
+    try{
+      const res = await fetch('https://www.googleapis.com/drive/v3/files?pageSize=1&fields=files(id)', { headers:{ Authorization:'Bearer '+getToken() } });
+      if(res.status === 401){ try{ await refresh(); }catch(e){ return false; } }
+      return true;
+    }catch(e){ return false; }
   }
 
   async function prepare(){

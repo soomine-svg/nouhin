@@ -222,7 +222,7 @@ $("#tableInput").onchange = async e => {
   if (!t || !Array.isArray(t["写真"])) { alert("これは振り分け表ではないようです。"); return; }
   state.table = t;
   state.index = buildIndex(t);
-  const kids = new Set(); t["写真"].forEach(p => p.c.forEach(c => kids.add(c)));
+  const kids = new Set(); t["写真"].forEach(p => p.c.forEach(c => { if (c !== "集合写真") kids.add(c); }));
   $("#tableInfo").hidden = false;
   $("#tableInfo").innerHTML = `<strong>${esc(t["園名"]||"")}</strong>　写真 ${t["写真"].length}枚 ／ お子さま ${kids.size}名　<span class="note">(${esc(t["作成日"]||"")})</span>`;
   $("#s1").classList.add("done"); $("#s2").hidden = false;
@@ -406,7 +406,8 @@ async function run(entries){
     if (files.length > 1) stat.sameContent += files.length - 1;
     // お預かりしたときの名前を優先する。無ければ最初に見つかったもの
     const file = files.find(f => f.name === rec.n) || files[0];
-    if (rec.c.length) add(file, rec.c.map(child => join(child, rec.d, file.name)));
+    // o があれば、その名前で書き出す(集合写真の 01_ 02_ の順番など)
+    if (rec.c.length) add(file, rec.c.map(child => join(child, rec.d, rec.o || file.name)));
     else if (!state.keep) add(file, [join("未分類", rec.d, file.name)]);
     else stat.skipped++;
   }
@@ -414,6 +415,8 @@ async function run(entries){
     stat.notInTable++;
     if (!state.keep) add(file, [join("未分類", "表にない写真", file.name)]);
   }
+
+  if (state.table["枚数をつける"]) addCounts(plan);
 
   log(`照合できた写真: ${stat.matched}枚（うち${stat.byHash}枚は名前が変わっていたので中身で照合`
       + (stat.byLook ? `、${stat.byLook}枚は明るさ調整などで変わっていたので見た目で照合` : "") + "）");
@@ -435,6 +438,14 @@ async function run(entries){
 
   if (state.mode === "fsa") await writeFSA(plan, stat);
   else await writeZip(plan, stat);
+}
+
+/* フォルダ名に「（16枚）」を付ける。実際に見つかった写真で数える。集合写真と未分類には付けない */
+function addCounts(plan){
+  const n = new Map(), skip = p => p[0] === "集合写真" || p[0] === "未分類";
+  const each = f => plan.forEach(it => it.dests.forEach((d, i) => { const p = d.split("/"); if (!skip(p)) f(it, i, p); }));
+  each((it, i, p) => { for (let k = 1; k < p.length; k++) { const key = p.slice(0, k).join("/"); n.set(key, (n.get(key) || 0) + 1); } });
+  each((it, i, p) => { it.dests[i] = p.map((x, k) => k < p.length - 1 ? `${x}（${n.get(p.slice(0, k + 1).join("/"))}枚）` : x).join("/"); });
 }
 
 async function writeFSA(plan, stat){
@@ -506,12 +517,11 @@ function finish(stat, folderName, zipName){
   if (stat.missing && stat.missing.length) {
     const byEv = new Map();
     for (const r of stat.missing) { const d = r.d || "（行事なし）"; if (!byEv.has(d)) byEv.set(d, []); byEv.get(d).push(r.n); }
-    let html = `<details class="alert warn" style="margin-top:10px"><summary><strong>振り分け表にあるのに見つからなかった写真 ${stat.missing.length}枚</strong>（クリックで一覧）</summary>
+    html += `<details class="alert warn" style="margin-top:10px"><summary><strong>振り分け表にあるのに見つからなかった写真 ${stat.missing.length}枚</strong>（クリックで一覧）</summary>
       <p style="margin:8px 0">お預かりしたときの写真が、選ばれたフォルダの中に無いか、切り抜き・回転などで中身が変わっています。<br>
       お送りいただいたときの写真が別の場所（スマホ・LINE・別のパソコン）にある場合は、そのフォルダも一緒に選んでもう一度お試しください。</p>`;
     for (const [d, names] of byEv) html += `<p style="margin:6px 0"><strong>${esc(d)}</strong>（${names.length}枚）<br><span style="font-size:12px;color:#555">${names.slice(0, 200).map(esc).join("、")}${names.length > 200 ? "、…" : ""}</span></p>`;
     html += `</details>`;
-    $("#result").insertAdjacentHTML("beforeend", html);
   }
   $("#result").innerHTML = html;
   $("#s5").scrollIntoView({behavior:"smooth", block:"start"});
